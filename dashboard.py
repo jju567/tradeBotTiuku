@@ -1084,15 +1084,23 @@ with st.sidebar:
                 st.caption(f"Esikatseluvirhe: {e_prev}")
 
             side_curr_cash = float(pm_side.portfolio_state.get("cash_balance", 0.0))
-            side_cash_input = st.number_input(
-                "Vapaa käteinen (€):",
-                min_value=0.0,
-                max_value=1_000_000.0,
-                value=side_curr_cash,
-                step=50.0,
-                key="side_cash_balance_input",
-                help="Nordnetin 'Käytettävissä'-saldo. Päivitetään samalla kertaa salkkuun.",
+            side_update_cash = st.checkbox(
+                "Päivitä myös vapaa käteinen",
+                value=False,
+                key="side_update_cash_chk",
+                help="Nordnetin CSV ei sisällä käteistä. Jätä pois päältä, jos haluat säilyttää nykyisen/P13-käteissaldon.",
             )
+            side_cash_input = None
+            if side_update_cash:
+                side_cash_input = st.number_input(
+                    "Vapaa käteinen (€):",
+                    min_value=0.0,
+                    max_value=1_000_000.0,
+                    value=side_curr_cash,
+                    step=50.0,
+                    key="side_cash_balance_input",
+                    help="Nordnetin 'Käytettävissä'-saldo. Päivitetään samalla kertaa salkkuun.",
+                )
             side_clean_sync = st.checkbox("Korvaa koko salkku (poista myydyt)", value=True, key="side_clean_sync")
             if st.button("🚀 Tuo salkku heti", key="side_btn_import", use_container_width=True):
                 try:
@@ -1102,7 +1110,8 @@ with st.sidebar:
                         preserve_hodl=not side_clean_sync,
                         cash_balance=side_cash_input,
                     )
-                    st.success(f"✅ Tuotiin {res_side['count']} omistusta, käteinen {side_cash_input:,.2f} €!")
+                    cash_msg = f", käteinen {side_cash_input:,.2f} €" if side_cash_input is not None else " (käteinen säilytetty)"
+                    st.success(f"✅ Tuotiin {res_side['count']} omistusta{cash_msg}!")
                     time.sleep(0.5)
                     st.rerun()
                 except Exception as ex_side:
@@ -1790,15 +1799,23 @@ def render_real_portfolio_view():
                     help="Päivittää P13-varjosalkun vastaamaan todellisia Nordnet-omistuksia ja hankintahintoja.",
                 )
             with col_opt2:
-                inline_cash = st.number_input(
-                    "Päivitä samalla vapaa käteinen (€):",
-                    min_value=0.0,
-                    max_value=1_000_000.0,
-                    value=float(cash_balance),
-                    step=50.0,
-                    key="inline_cash_input",
-                    help="Nordnetin CSV-vienti sisältää vain osakkeet. Voit päivittää tilin käteissaldon tässä samalla!",
+                update_cash_cand = st.checkbox(
+                    "Päivitä myös vapaa käteinen",
+                    value=False,
+                    key="chk_update_cash_real",
+                    help="Nordnetin CSV sisältää vain osakkeet. Pidä pois päältä, jos et halua ylikirjoittaa nykyistä käteissaldoa.",
                 )
+                inline_cash = None
+                if update_cash_cand:
+                    inline_cash = st.number_input(
+                        "Päivitä samalla vapaa käteinen (€):",
+                        min_value=0.0,
+                        max_value=1_000_000.0,
+                        value=float(cash_balance),
+                        step=50.0,
+                        key="inline_cash_input",
+                        help="Nordnetin CSV-vienti sisältää vain osakkeet. Voit päivittää tilin käteissaldon tässä samalla!",
+                    )
 
             if st.button("🚀 Tuo ja Päivitä Reaalisalkku", type="primary", use_container_width=True):
                 res = pm.import_from_csv_bytes(file_bytes, sync_p13=sync_p13_cand, preserve_hodl=not clean_sync_cand, cash_balance=inline_cash)
@@ -1809,7 +1826,8 @@ def render_real_portfolio_view():
                     pass
 
                 p13_msg = " ja synkronoitiin P13 Live Candidate" if res.get("p13_synced") else ""
-                st.success(f"🎉 **Onnistui!** Salkku päivitetty ({res['count']} positiota{p13_msg}, käteinen {inline_cash:,.2f} €).")
+                cash_msg = f", käteinen {inline_cash:,.2f} €" if inline_cash is not None else ", käteinen säilytetty"
+                st.success(f"🎉 **Onnistui!** Salkku päivitetty ({res['count']} positiota{p13_msg}{cash_msg}).")
                 time.sleep(0.5)
                 st.rerun()
 

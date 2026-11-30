@@ -296,3 +296,35 @@ class TestNordnetCSVImporter:
         assert holdings["FARON.HE"]["avg_price"] == pytest.approx(0.4041)
         assert holdings["FARON.HE"]["currency"] == "EUR"
         assert holdings["FARON.HE"]["market_value_eur"] == pytest.approx(953.1)
+
+    def test_sync_p13_preserves_cash_when_cash_balance_none(self, tmp_path):
+        """Importing CSV without explicit cash_balance must not overwrite P13 cash with stale tiuku_portfolio cash."""
+        import json
+        from core.portfolio import PortfolioManager
+
+        tiuku_file = tmp_path / "tiuku_portfolio.json"
+        tiuku_file.write_text(json.dumps({"cash_balance": 3519.0, "holdings": {}}), encoding="utf-8")
+
+        p13_file = tmp_path / "portfolio_P13_Live_Candidate_state.json"
+        p13_file.write_text(json.dumps({
+            "portfolio_id": "P13_Live_Candidate",
+            "starting_balance": 7900.0,
+            "cash_balance": 1301.45,
+            "positions": [],
+        }), encoding="utf-8")
+
+        pm = PortfolioManager(portfolio_file=tiuku_file)
+        csv_bytes = "Nimi\tMäärä\tKeskikurssi\nMarimekko\t233\t9,6215\n".encode("utf-8")
+
+        # 1) Without cash_balance: P13's 1301.45 must be preserved (not overwritten by 3519.0)
+        res = pm.import_from_csv_bytes(csv_bytes, sync_p13=True, p13_state_path=p13_file, cash_balance=None)
+        assert res["p13_synced"] is True
+        p13_after = json.loads(p13_file.read_text(encoding="utf-8"))
+        assert p13_after["cash_balance"] == pytest.approx(1301.45)
+        assert pm.portfolio_state["cash_balance"] == pytest.approx(1301.45)
+
+        # 2) With explicit cash_balance: both tiuku_portfolio and P13 are updated
+        pm.import_from_csv_bytes(csv_bytes, sync_p13=True, p13_state_path=p13_file, cash_balance=2000.0)
+        p13_after_explicit = json.loads(p13_file.read_text(encoding="utf-8"))
+        assert p13_after_explicit["cash_balance"] == pytest.approx(2000.0)
+        assert pm.portfolio_state["cash_balance"] == pytest.approx(2000.0)

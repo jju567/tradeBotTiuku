@@ -261,7 +261,7 @@ class PortfolioManager:
 
         if sync_p13:
             p13_file = p13_state_path or (config.DATA_DIR / "portfolios" / "portfolio_P13_Live_Candidate_state.json")
-            self._sync_to_p13_state(p13_file, updated_holdings)
+            self._sync_to_p13_state(p13_file, updated_holdings, sync_cash=(cash_balance is not None))
 
         return updated_holdings, count
 
@@ -325,7 +325,7 @@ class PortfolioManager:
         p13_synced = False
         if sync_p13:
             p13_file = p13_state_path or (config.DATA_DIR / "portfolios" / "portfolio_P13_Live_Candidate_state.json")
-            p13_synced = self._sync_to_p13_state(p13_file, updated_holdings)
+            p13_synced = self._sync_to_p13_state(p13_file, updated_holdings, sync_cash=(cash_balance is not None))
 
         return {
             "success": True,
@@ -347,7 +347,7 @@ class PortfolioManager:
         existing = dict(self.portfolio_state.get("holdings", {}))
         return NordnetCSVImporter.preview_csv_bytes(content_bytes, existing, preserve_hodl=preserve_hodl)
 
-    def _sync_to_p13_state(self, p13_file: Path, updated_holdings: Dict[str, Any]) -> bool:
+    def _sync_to_p13_state(self, p13_file: Path, updated_holdings: Dict[str, Any], sync_cash: bool = False) -> bool:
         """Syncs imported holdings into P13 Live Candidate state file."""
         p13_path = Path(p13_file)
         if not p13_path.exists():
@@ -524,8 +524,12 @@ class PortfolioManager:
                     new_p13_positions.append(new_pos)
 
             p13_data["positions"] = new_p13_positions
-            if "cash_balance" in self.portfolio_state:
+            if (sync_cash or p13_data.get("cash_balance") is None) and "cash_balance" in self.portfolio_state:
                 p13_data["cash_balance"] = float(self.portfolio_state["cash_balance"])
+            elif p13_data.get("cash_balance") is not None:
+                # Preserve P13's authoritative cash balance and keep tiuku_portfolio.json aligned
+                self.portfolio_state["cash_balance"] = round(float(p13_data["cash_balance"]), 2)
+                self.save_state()
             p13_data["updated_at"] = datetime.now().isoformat()
             StateVault().backup_state(p13_path)
             _atomic_write_json(p13_path, p13_data)
