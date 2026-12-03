@@ -140,6 +140,7 @@ portfolios:
     description: "Live 7.9k € OST Hybrid: 70% Nordic Mid-Cap Core + 30% US/Nordic Micro-Cap Satellite"
     start_cash: 7900
     ignore_hodl_positions: true # Never touch holdings where hodl=True (e.g., FARON.HE)
+    reconcile_p13_next_day_fills: false # Never auto-cancel positions on T+1 gap-up; keep paper portfolio synced with buy alerts
     partial_take_profit: true
     take_profit_threshold_pct: 0.25
     partial_sell_fraction: 0.50

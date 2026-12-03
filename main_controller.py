@@ -377,7 +377,7 @@ class PortfolioConfig:
     ignore_hodl_positions: bool = False
     portfolio_max_drawdown_alert_pct: float = -15.0
     risk_off_recovery_pct: float = -8.0
-    reconcile_p13_next_day_fills: bool = True
+    reconcile_p13_next_day_fills: bool = False
     max_new_buys_per_cycle: Optional[int] = None
     min_days_between_buys: Optional[int] = None
     max_new_buys_per_7d: Optional[int] = None
@@ -482,6 +482,7 @@ class PortfolioConfig:
             description=data.get("description"),
             ignore_hodl_positions=ignore_hodl,
             portfolio_max_drawdown_alert_pct=dd_alert,
+            reconcile_p13_next_day_fills=bool(data.get("reconcile_p13_next_day_fills", False)),
             max_new_buys_per_cycle=max_new_buys_cycle_val,
             min_days_between_buys=min_days_between_buys_val,
             max_new_buys_per_7d=max_new_buys_7d_val,
@@ -3771,7 +3772,7 @@ class MasterLiveTradingDaemon:
 
         # 1. Audit open positions with Execution_Verified == False
         unfilled_positions_to_cancel: List[Dict[str, Any]] = []
-        reconcile_fills = bool(getattr(portfolio.config, "reconcile_p13_next_day_fills", True))
+        reconcile_fills = bool(getattr(portfolio.config, "reconcile_p13_next_day_fills", False))
         for pos in list(portfolio.positions):
             if portfolio.is_hodl_position(pos):
                 continue

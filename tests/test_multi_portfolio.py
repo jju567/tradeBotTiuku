@@ -2172,10 +2172,11 @@ def test_drawdown_capital_flow_adjustment_and_hysteresis(tmp_path):
     assert port.last_screening_block_reason != "BLOCKED_BY_DRAWDOWN_RISK_OFF"
 
 
-def test_unfilled_gap_up_cancels_ghost_buy_and_refunds_cash(tmp_path):
+def test_unfilled_gap_up_keeps_position_by_default(tmp_path):
     """
-    TASK-05: When Next-Day Low > Limit Price (UNFILLED_GAP_UP), audit_p13_next_day_executions
-    removes the unfilled ghost buy from portfolio.positions and refunds the full Total_Cost_EUR to cash_balance.
+    By default (reconcile_p13_next_day_fills=False), UNFILLED_GAP_UP is logged to
+    p13_execution_audit.csv for diagnostics, but the position is NOT automatically
+    removed from portfolio.positions so the paper portfolio stays synced with buy alerts.
     """
     from datetime import datetime, timedelta, timezone
     from main_controller import MasterLiveTradingDaemon, PortfolioInstance, PortfolioConfig
@@ -2185,6 +2186,53 @@ def test_unfilled_gap_up_cancels_ghost_buy_and_refunds_cash(tmp_path):
     daemon.market_engine.fx_rates = {"EURUSD": 1.00, "EURSEK": 10.0}
 
     cfg = PortfolioConfig(portfolio_id="P13_Live_Candidate", start_cash=10000.0)
+    p = PortfolioInstance(cfg, base_dir=tmp_path)
+    yesterday_str = (datetime.now(timezone.utc).date() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    p.cash_balance = 7991.0
+    p.positions = [
+        {
+            "Ticker": "GAPUP.HE",
+            "Buy Date": yesterday_str,
+            "Buy Price": 20.0,
+            "Limit Price": 20.04,
+            "Shares": 100,
+            "Capital Invested": 2009.0,
+            "Total_Cost_EUR": 2009.0,
+            "Broker_Fee_EUR": 9.0,
+            "Estimated_FX_Fee_EUR": 0.0,
+            "Currency": "EUR",
+            "Sub_Strategy": "core_nordic_midcap_quality",
+            "Execution_Verified": False,
+        }
+    ]
+    daemon.market_engine.next_day_ohlc_cache = {
+        "GAPUP.HE": {"Open": 21.00, "Low": 20.80, "High": 22.00, "Close": 21.50},
+    }
+    audited = daemon.audit_p13_next_day_executions(p)
+    assert audited == 1
+    assert len(p.positions) == 1
+    assert p.positions[0]["Would_Have_Filled"] == "UNFILLED_GAP_UP"
+    assert p.cash_balance == pytest.approx(7991.0)
+
+
+def test_unfilled_gap_up_cancels_ghost_buy_and_refunds_cash_when_reconcile_enabled(tmp_path):
+    """
+    When reconcile_p13_next_day_fills=True is explicitly enabled and Next-Day Low > Limit Price
+    (UNFILLED_GAP_UP), audit_p13_next_day_executions removes the unfilled buy and refunds Total_Cost_EUR.
+    """
+    from datetime import datetime, timedelta, timezone
+    from main_controller import MasterLiveTradingDaemon, PortfolioInstance, PortfolioConfig
+
+    daemon = MasterLiveTradingDaemon.__new__(MasterLiveTradingDaemon)
+    daemon.market_engine = type("Engine", (), {})()
+    daemon.market_engine.fx_rates = {"EURUSD": 1.00, "EURSEK": 10.0}
+
+    cfg = PortfolioConfig(
+        portfolio_id="P13_Live_Candidate",
+        start_cash=10000.0,
+        reconcile_p13_next_day_fills=True,
+    )
     p = PortfolioInstance(cfg, base_dir=tmp_path)
     yesterday_str = (datetime.now(timezone.utc).date() - timedelta(days=1)).strftime("%Y-%m-%d")
 
