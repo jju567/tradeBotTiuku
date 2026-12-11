@@ -1,0 +1,11 @@
+[Unit]
+Description=tradeBotTiuku Service & Heartbeat Watchdog Check
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tradeBotTiuku
+Environment="PATH=/home/ubuntu/tradeBotTiuku/venv/bin:/usr/local/bin:/usr/bin"
+EnvironmentFile=-/home/ubuntu/tradeBotTiuku/.env
+ExecStart=/home/ubuntu/tradeBotTiuku/venv/bin/python scripts/service_watchdog.py --check-health --max-stale-minutes 45 --cooldown-minutes 60

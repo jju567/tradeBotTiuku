@@ -8,14 +8,19 @@ interrupting trading execution if SMTP fails.
 
 from __future__ import annotations
 
+import html
+import json
 import logging
 import os
 import smtplib
+import socket
+import time
+import traceback
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("email_notifier")
 from utils.company_names import get_company_name, format_company_title
@@ -23,6 +28,8 @@ from utils.company_names import get_company_name, format_company_title
 # Locate .env in workspace root
 _BASE_DIR = Path(__file__).resolve().parent
 _ENV_FILE = _BASE_DIR / ".env"
+_ERROR_ALERT_COOLDOWN_FILE = _BASE_DIR / "data" / "error_alert_cooldowns.json"
+_ERROR_ALERT_MEMORY_COOLDOWNS: Dict[str, float] = {}
 
 
 def load_env_credentials() -> Dict[str, str]:
@@ -385,5 +392,203 @@ def send_run_summary_email(
         return True
     except Exception as e:
         logger.warning(f"Failed to send run summary email ({subject}): {e}. Continuing without interruption.")
+        return False
+
+
+def _load_error_cooldowns(cooldown_file: Path) -> Dict[str, float]:
+    """Loads persisted error-alert timestamps from JSON, failing gracefully."""
+    if not cooldown_file.exists():
+        return {}
+    try:
+        with open(cooldown_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float))}
+    except Exception as e:
+        logger.debug(f"Could not read error alert cooldown file {cooldown_file}: {e}")
+    return {}
+
+
+def _save_error_cooldowns(cooldown_file: Path, cooldowns: Dict[str, float], now_ts: float) -> None:
+    """Atomically persists error-alert cooldown timestamps, pruning entries older than 7 days."""
+    try:
+        cutoff = now_ts - 7 * 86400
+        pruned = {k: v for k, v in cooldowns.items() if v >= cutoff}
+        cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cooldown_file.with_name(f"{cooldown_file.name}.{os.getpid()}.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(pruned, f, indent=2)
+        os.replace(tmp_path, cooldown_file)
+    except Exception as e:
+        logger.debug(f"Could not persist error alert cooldown file {cooldown_file}: {e}")
+
+
+def send_error_alert(
+    source: str,
+    error: Any,
+    tb_str: Optional[str] = None,
+    cooldown_minutes: float = 45.0,
+    alert_key: Optional[str] = None,
+    extra_details: Optional[Dict[str, Any]] = None,
+    cooldown_file: Optional[Path] = None,
+) -> bool:
+    """
+    Sends an automated error alert email using existing SMTP credentials, with per-error cooldown
+    to prevent inbox flooding during retry loops or service crash-loops.
+
+    Parameters:
+        source: Component name (e.g. 'Scheduler', 'Daemon Loop', 'systemd:tradebot-tiuku-daemon.service')
+        error: Exception instance or error message string
+        tb_str: Optional formatted traceback / diagnostic log excerpt
+        cooldown_minutes: Minimum minutes between identical alerts (default: 45 min)
+        alert_key: Optional custom deduplication key
+        extra_details: Optional dict of additional key/value context
+        cooldown_file: Optional path override for persisted cooldown timestamps
+
+    Returns:
+        True if email was sent, False if suppressed by cooldown, unconfigured, or SMTP failed.
+    """
+    if isinstance(error, BaseException):
+        error_type = type(error).__name__
+        error_msg = str(error)
+        if tb_str is None:
+            formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            tb_str = formatted.strip() or None
+    else:
+        error_type = "Error"
+        error_msg = str(error)
+
+    effective_key = alert_key or f"{source}::{error_type}::{error_msg[:120]}"
+    cd_file = cooldown_file if cooldown_file is not None else _ERROR_ALERT_COOLDOWN_FILE
+    now_ts = time.time()
+
+    if cooldown_minutes and cooldown_minutes > 0:
+        cooldown_sec = float(cooldown_minutes) * 60.0
+        persisted = _load_error_cooldowns(cd_file)
+        last_sent = max(
+            _ERROR_ALERT_MEMORY_COOLDOWNS.get(effective_key, 0.0),
+            persisted.get(effective_key, 0.0),
+        )
+        elapsed = now_ts - last_sent
+        if last_sent > 0 and elapsed < cooldown_sec:
+            remaining_min = (cooldown_sec - elapsed) / 60.0
+            logger.info(
+                f"Suppressing duplicate error alert email for '{effective_key}' "
+                f"(cooldown active, {remaining_min:.1f} min remaining)."
+            )
+            return False
+
+    creds = load_env_credentials()
+    smtp_server = creds.get("SMTP_SERVER", "").strip()
+    smtp_port = int(creds.get("SMTP_PORT", "587"))
+    smtp_user = creds.get("SMTP_USER", "").strip()
+    smtp_pass = creds.get("SMTP_PASS", "").strip()
+    alert_email = creds.get("ALERT_EMAIL", "").strip()
+
+    if not smtp_server or not alert_email:
+        logger.info(
+            f"SMTP not configured (SMTP_SERVER='{smtp_server}', ALERT_EMAIL='{alert_email}'). "
+            f"Skipping error alert email for [{source}] {error_type}."
+        )
+        return False
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    hostname = socket.gethostname()
+    short_msg = error_msg.splitlines()[0][:80] if error_msg else error_type
+    subject = f"🚨 TRADE BOT VIRHE [{source}]: {error_type} — {short_msg}"
+
+    details_map: Dict[str, Any] = {
+        "Lähde": source,
+        "Palvelin": hostname,
+        "Aikaleima": now_str,
+        "Virhetyyppi": error_type,
+        "Virheviesti": error_msg,
+        "Cooldown": f"{cooldown_minutes:.0f} min",
+    }
+    if extra_details:
+        details_map.update(extra_details)
+
+    # Plain text body
+    text_lines = [
+        "TRADE BOT - AUTOMAATTINEN VIRHEHÄLYTYS",
+        "=" * 70,
+    ]
+    for k, v in details_map.items():
+        text_lines.append(f"{k:<16}: {v}")
+    if tb_str:
+        text_lines.append("-" * 70)
+        text_lines.append("TRACEBACK / LOKITIEDOT:")
+        text_lines.append(tb_str)
+    text_lines.append("=" * 70)
+    body_text = "\n".join(text_lines)
+
+    # HTML body
+    rows_html = "".join(
+        f"<tr><td style='padding:6px 12px;font-weight:600;color:#475569;vertical-align:top;white-space:nowrap;'>"
+        f"{html.escape(str(k))}</td>"
+        f"<td style='padding:6px 12px;color:#0f172a;word-break:break-word;'>{html.escape(str(v))}</td></tr>"
+        for k, v in details_map.items()
+    )
+    tb_html_block = ""
+    if tb_str:
+        tb_html_block = (
+            "<h3 style='margin:18px 0 8px 0;font-size:0.95rem;color:#991b1b;'>Traceback / Lokitiedot</h3>"
+            f"<pre style='background:#0f172a;color:#f8fafc;padding:12px 14px;border-radius:6px;"
+            f"font-size:0.8rem;line-height:1.45;overflow-x:auto;white-space:pre-wrap;word-break:break-word;'>"
+            f"{html.escape(tb_str)}</pre>"
+        )
+
+    body_html = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b;max-width:720px;margin:0 auto;padding:16px;">
+  <div style="background:#991b1b;padding:16px 20px;border-radius:8px 8px 0 0;color:#fef2f2;">
+    <h2 style="margin:0;font-size:1.25rem;">🚨 tradeBotTiuku Virhehälytys</h2>
+    <p style="margin:4px 0 0 0;font-size:0.85rem;color:#fecaca;">{html.escape(source)} &bull; {html.escape(hostname)} &bull; {html.escape(now_str)}</p>
+  </div>
+  <div style="border:1px solid #fecaca;border-top:none;padding:20px;border-radius:0 0 8px 8px;background:#ffffff;">
+    <table style="width:100%;border-collapse:collapse;border:1px solid #f1f5f9;background:#f8fafc;border-radius:6px;overflow:hidden;">
+      <tbody>
+        {rows_html}
+      </tbody>
+    </table>
+    {tb_html_block}
+    <p style="margin-top:18px;font-size:0.8rem;color:#94a3b8;border-top:1px solid #e2e8f0;padding-top:12px;">
+      Automaattinen virhehälytys (tradeBotTiuku). Sama virhe vaimennetaan seuraavaksi {cooldown_minutes:.0f} minuutiksi.
+    </p>
+  </div>
+</body>
+</html>
+"""
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = smtp_user or "tradebot@localhost"
+    msg["To"] = alert_email
+    msg.attach(MIMEText(body_text, "plain", "utf-8"))
+    msg.attach(MIMEText(body_html, "html", "utf-8"))
+
+    try:
+        logger.info(f"Sending error alert email [{source}] to {alert_email}...")
+        if smtp_port == 465:
+            server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=15)
+        else:
+            server = smtplib.SMTP(smtp_server, smtp_port, timeout=15)
+            server.starttls()
+
+        if smtp_user and smtp_pass:
+            server.login(smtp_user, smtp_pass)
+
+        server.sendmail(msg["From"], [alert_email], msg.as_string())
+        server.quit()
+        logger.info(f"Successfully sent error alert email: {subject}")
+
+        _ERROR_ALERT_MEMORY_COOLDOWNS[effective_key] = now_ts
+        persisted = _load_error_cooldowns(cd_file)
+        persisted[effective_key] = now_ts
+        _save_error_cooldowns(cd_file, persisted, now_ts)
+        return True
+    except Exception as send_err:
+        logger.warning(f"Failed to send error alert email ({subject}): {send_err}. Continuing without interruption.")
         return False
 

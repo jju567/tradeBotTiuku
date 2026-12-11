@@ -1,0 +1,11 @@
+[Unit]
+Description=tradeBotTiuku Failure Email Alert for %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tradeBotTiuku
+Environment="PATH=/home/ubuntu/tradeBotTiuku/venv/bin:/usr/local/bin:/usr/bin"
+EnvironmentFile=-/home/ubuntu/tradeBotTiuku/.env
+ExecStart=/home/ubuntu/tradeBotTiuku/venv/bin/python scripts/service_watchdog.py --on-failure %i --cooldown-minutes 60

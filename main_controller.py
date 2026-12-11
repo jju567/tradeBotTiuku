@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,7 +65,7 @@ if str(BASE_DIR) not in sys.path:
 from dotenv import load_dotenv
 load_dotenv(BASE_DIR / ".env")
 
-from email_notifier import send_portfolio_alert, send_run_summary_email
+from email_notifier import send_error_alert, send_portfolio_alert, send_run_summary_email
 from screener.financial_metrics_engine import (
     audit_candidates_data,
     calculate_candidate_score,
@@ -2989,6 +2990,22 @@ class MasterLiveTradingDaemon:
                     f"✅ [{cfg.portfolio_id}] Drawdown recovered to {port_dd_pct:.1f}% (>= {recovery_pct:.1f}% hysteresis threshold). Exiting RISK-OFF mode."
                 )
 
+        held_tickers = {p["Ticker"] for p in portfolio.positions}
+        today = datetime.now(timezone.utc).date()
+
+        # Cooldown guard from closed trades
+        cooldown_tickers: Dict[str, Any] = {}
+        for trade in portfolio.load_trade_history():
+            t_sym = (trade.get("Ticker") or "").strip().upper()
+            s_date_str = trade.get("Sell Date")
+            if t_sym and s_date_str:
+                try:
+                    s_dt = datetime.strptime(str(s_date_str)[:10], "%Y-%m-%d").date()
+                    if t_sym not in cooldown_tickers or s_dt > cooldown_tickers[t_sym]:
+                        cooldown_tickers[t_sym] = s_dt
+                except Exception:
+                    pass
+
         if getattr(portfolio, "risk_off_mode", False):
             buffer_pct = 0.60
             min_required_cash = baseline_equity * buffer_pct
@@ -3008,22 +3025,6 @@ class MasterLiveTradingDaemon:
                     max_buys_allowed=0,
                 )
             return 0
-
-        held_tickers = {p["Ticker"] for p in portfolio.positions}
-        today = datetime.now(timezone.utc).date()
-
-        # Cooldown guard from closed trades
-        cooldown_tickers: Dict[str, Any] = {}
-        for trade in portfolio.load_trade_history():
-            t_sym = (trade.get("Ticker") or "").strip().upper()
-            s_date_str = trade.get("Sell Date")
-            if t_sym and s_date_str:
-                try:
-                    s_dt = datetime.strptime(str(s_date_str)[:10], "%Y-%m-%d").date()
-                    if t_sym not in cooldown_tickers or s_dt > cooldown_tickers[t_sym]:
-                        cooldown_tickers[t_sym] = s_dt
-                except Exception:
-                    pass
 
         open_count = len(portfolio.active_positions())
         if open_count >= cfg.slots:
@@ -4223,7 +4224,14 @@ class MasterLiveTradingDaemon:
                     logger.info("Daemon stopped by user.")
                     break
                 except Exception as e:
-                    logger.error(f"Unexpected error in daemon loop: {e}. Retrying in 60s...")
+                    tb_str = traceback.format_exc()
+                    logger.error(f"Unexpected error in daemon loop: {e}. Retrying in 60s...\n{tb_str}")
+                    send_error_alert(
+                        source="Daemon Loop",
+                        error=e,
+                        tb_str=tb_str,
+                        cooldown_minutes=45.0,
+                    )
                     time.sleep(60)
         finally:
             self._update_daemon_status("stopped", "loop", daily_at="N/A")
@@ -4251,7 +4259,14 @@ class MasterLiveTradingDaemon:
             try:
                 self.run_cycle()
             except Exception as e:
-                logger.error(f"Virhe alkukierroksessa: {e}")
+                tb_str = traceback.format_exc()
+                logger.error(f"Virhe alkukierroksessa: {e}\n{tb_str}")
+                send_error_alert(
+                    source="Scheduler (Alkukierros)",
+                    error=e,
+                    tb_str=tb_str,
+                    cooldown_minutes=45.0,
+                )
 
         logger.info(f"⏰ [Scheduler] Ajastin aktivoitu: Päivittäinen iltasykli asetettu klo {daily_at} (järjestelmäaika)")
         schedule.every().day.at(daily_at).do(self.run_cycle)
@@ -4271,7 +4286,14 @@ class MasterLiveTradingDaemon:
                     logger.info("🛑 [Scheduler] Ajastin pysäytetty käyttäjän toimesta.")
                     break
                 except Exception as e:
-                    logger.error(f"❌ [Scheduler] Odottamaton virhe ajastinsilmukassa: {e}. Yritetään uudelleen 60s kuluttua...")
+                    tb_str = traceback.format_exc()
+                    logger.error(f"❌ [Scheduler] Odottamaton virhe ajastinsilmukassa: {e}. Yritetään uudelleen 60s kuluttua...\n{tb_str}")
+                    send_error_alert(
+                        source="Scheduler",
+                        error=e,
+                        tb_str=tb_str,
+                        cooldown_minutes=45.0,
+                    )
                     time.sleep(60)
         finally:
             self._update_daemon_status("stopped", "schedule", daily_at=daily_at)

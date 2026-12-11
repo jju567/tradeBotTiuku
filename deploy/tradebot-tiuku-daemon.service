@@ -1,6 +1,7 @@
 [Unit]
 Description=tradeBotTiuku Paper Trader Live Daemon
 After=network.target
+OnFailure=tradebot-tiuku-alert@%n.service
 
 [Service]
 Type=simple

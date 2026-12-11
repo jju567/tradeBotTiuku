@@ -177,3 +177,34 @@ Lisää tiedostoon rivi (korvaa `ubuntu` palvelimen käyttäjätunnuksella):
 ubuntu ALL=(ALL) NOPASSWD: /bin/systemctl restart tradebot-tiuku-daemon, /bin/systemctl restart tradebot-tiuku, /bin/systemctl restart tradebot-tiuku-ui
 ```
 *Huom: Vaikka sudoers-riviä ei olisi lisätty, järjestelmä käyttää automaattista fallbackia: se sulkee vanhan `main_controller.py`-prosessin, jolloin systemd (`Restart=always`) nostaa sen automaattisesti 5 sekunnissa uudelleen pystyyn.*
+
+---
+
+## 🚨 9. Automaattiset Virhe- & Kaatumishälytykset Sähköpostiin (OnFailure + Watchdog)
+
+Järjestelmä käyttää `.env`-tiedoston SMTP-asetuksia (`SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `ALERT_EMAIL`) hälyttämään sähköpostitse, jos:
+1. `main_controller.py`:n ajastinsilmukassa tapahtuu odottamaton poikkeus (sis. traceback ja 45 min cooldown).
+2. `tradebot-tiuku-daemon.service` tai `tradebot-tiuku-ui.service` kaatuu (`OnFailure=tradebot-tiuku-alert@%n.service`).
+3. Palvelu jää pysähtyneeksi tai daemonin heartbeat (`data/daemon_status.json`) jumiutuu yli 45 minuutiksi (`tradebot-tiuku-watchdog.timer`, tarkistus 10 min välein, 60 min cooldown).
+
+### Asennus palvelimella:
+```bash
+sudo cp deploy/tradebot-tiuku-daemon.service /etc/systemd/system/
+sudo cp deploy/tradebot-tiuku-ui.service /etc/systemd/system/
+sudo cp deploy/tradebot-tiuku-alert@.service /etc/systemd/system/
+sudo cp deploy/tradebot-tiuku-watchdog.service /etc/systemd/system/
+sudo cp deploy/tradebot-tiuku-watchdog.timer /etc/systemd/system/
+
+sudo systemctl daemon-reload
+sudo systemctl restart tradebot-tiuku-daemon tradebot-tiuku-ui
+sudo systemctl enable --now tradebot-tiuku-watchdog.timer
+```
+
+### Watchdogin tila ja testaus:
+```bash
+# Tarkista ajastimen tila
+systemctl list-timers tradebot-tiuku-watchdog.timer
+
+# Aja terveystarkistus manuaalisesti
+/home/ubuntu/tradeBotTiuku/venv/bin/python scripts/service_watchdog.py --check-health
+```
