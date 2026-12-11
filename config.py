@@ -36,14 +36,35 @@ ETF_WATCHLIST_PATH = DATA_DIR / "etf_watchlist.json"
 for directory in [DATA_DIR, LOG_DIR, REPORT_OUTPUT_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
 
-# API Keys & Services (Unified on OpenRouter & Gemini 2.5 Flash)
+# API Keys & Services (Unified on OpenRouter & Gemini Flash Lite)
+DEFAULT_OPENROUTER_MODEL = "google/gemini-3.5-flash-lite"
+RETIRED_OPENROUTER_MODELS = {
+    "google/gemini-2.5-flash": DEFAULT_OPENROUTER_MODEL,
+    "meta-llama/llama-3-8b-instruct:free": "google/gemini-2.5-flash-lite",
+}
+
+
+def resolve_openrouter_model(model: str | None) -> str:
+    """Maps retired OpenRouter model IDs to active equivalents."""
+    m = (model or "").strip()
+    if not m:
+        return DEFAULT_OPENROUTER_MODEL
+    return RETIRED_OPENROUTER_MODELS.get(m, m)
+
+
 OPENROUTER_API_KEY = env.get("OPENROUTER_API_KEY", os.environ.get("OPENROUTER_API_KEY", ""))
-OPENROUTER_MODEL = env.get("OPENROUTER_MODEL", os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-flash"))
-OPENROUTER_FALLBACK_MODEL = env.get("OPENROUTER_FALLBACK_MODEL", os.environ.get("OPENROUTER_FALLBACK_MODEL", "meta-llama/llama-3.3-70b-instruct"))
+OPENROUTER_MODEL = resolve_openrouter_model(
+    env.get("OPENROUTER_MODEL", os.environ.get("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL))
+)
+OPENROUTER_FALLBACK_MODEL = resolve_openrouter_model(
+    env.get("OPENROUTER_FALLBACK_MODEL", os.environ.get("OPENROUTER_FALLBACK_MODEL", "google/gemini-2.5-flash-lite"))
+)
 OPENROUTER_BASE_URL = env.get("OPENROUTER_BASE_URL", os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"))
 
 OPENAI_API_KEY = OPENROUTER_API_KEY or env.get("OPENAI_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
-OPENAI_MODEL = env.get("OPENROUTER_MODEL", env.get("OPENAI_MODEL", "google/gemini-2.5-flash"))
+OPENAI_MODEL = resolve_openrouter_model(
+    env.get("OPENROUTER_MODEL", env.get("OPENAI_MODEL", DEFAULT_OPENROUTER_MODEL))
+)
 
 # Nordnet Credentials & API Settings
 NORDNET_USERNAME = env.get("NORDNET_USERNAME", "")

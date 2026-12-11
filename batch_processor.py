@@ -57,7 +57,7 @@ DEFAULT_STATUS_JSON = BASE_DIR / "data" / "batch_status.json"
 # OpenRouter Constants
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_FREE_MODEL = os.getenv("OPENROUTER_FREE_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
-DEFAULT_PAID_MODEL = os.getenv("OPENROUTER_PAID_MODEL", "google/gemini-2.5-flash")
+DEFAULT_PAID_MODEL = os.getenv("OPENROUTER_PAID_MODEL", "google/gemini-3.5-flash-lite")
 DEFAULT_OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", DEFAULT_FREE_MODEL)
 MAX_RETRIES = 3
 RETRY_BACKOFF_SECONDS = 60.0

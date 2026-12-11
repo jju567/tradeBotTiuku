@@ -35,7 +35,17 @@ logger = logging.getLogger(__name__)
 
 # OpenRouter API Endpoints and Defaults
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3-8b-instruct:free"
+DEFAULT_OPENROUTER_MODEL = "google/gemini-3.5-flash-lite"
+FALLBACK_OPENROUTER_MODEL = "google/gemini-2.5-flash-lite"
+_RETIRED_MODELS = {
+    "google/gemini-2.5-flash": DEFAULT_OPENROUTER_MODEL,
+    "meta-llama/llama-3-8b-instruct:free": FALLBACK_OPENROUTER_MODEL,
+}
+
+
+def _resolve_model(model: Optional[str]) -> str:
+    m = (model or "").strip() or DEFAULT_OPENROUTER_MODEL
+    return _RETIRED_MODELS.get(m, m)
 
 # Rate Limiting Configuration
 DEFAULT_THROTTLE_SLEEP = 7.0      # Mandatory politeness delay between successful API requests (seconds)
@@ -497,6 +507,7 @@ def _call_openrouter_api(
     max_retries: int = MAX_RETRIES,
 ) -> Optional[Dict[str, Any]]:
     """Internal helper to invoke OpenRouter API with rate-limiting backoff."""
+    resolved_model = _resolve_model(model)
     headers = {
         "Authorization": f"Bearer {api_key.strip()}",
         "HTTP-Referer": "https://github.com/tradeBotTiuku/screener",
@@ -504,7 +515,7 @@ def _call_openrouter_api(
         "Content-Type": "application/json",
     }
     payload = {
-        "model": model,
+        "model": resolved_model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
@@ -515,20 +526,22 @@ def _call_openrouter_api(
     for attempt in range(1, max_retries + 1):
         try:
             response = requests.post(OPENROUTER_API_URL, headers=headers, json=payload, timeout=60.0)
+            if response.status_code == 404 and payload["model"] != FALLBACK_OPENROUTER_MODEL:
+                logger.warning(
+                    f"OpenRouter API returned HTTP 404 for '{payload['model']}'. "
+                    f"Retrying with fallback model '{FALLBACK_OPENROUTER_MODEL}'..."
+                )
+                payload["model"] = FALLBACK_OPENROUTER_MODEL
+                continue
             if response.status_code in (401, 402, 403, 404):
                 if response.status_code == 402:
-                    # 402 on free-tier model = daily request quota exhausted.
-                    # Account has sufficient credit ($10+); this is purely a rate cap on the
-                    # free model (meta-llama/llama-3-8b-instruct:free). Resets after ~24h.
-                    # Retrying won't help — fall back to rule-based logic for this cycle.
                     logger.warning(
-                        f"[LLM DEGRADED MODE] OpenRouter HTTP 402 — daily free-tier quota "
-                        f"exhausted for {os.getenv('OPENROUTER_MODEL', DEFAULT_OPENROUTER_MODEL)}. "
-                        "Falling back to rule-based (context-free) logic for this cycle. "
-                        "Quota resets automatically after ~24h."
+                        f"[LLM DEGRADED MODE] OpenRouter HTTP 402 — daily quota "
+                        f"exhausted for {payload['model']}. "
+                        "Falling back to rule-based (context-free) logic for this cycle."
                     )
                 else:
-                    logger.warning(f"OpenRouter API returned HTTP {response.status_code}. Using fallback.")
+                    logger.warning(f"OpenRouter API returned HTTP {response.status_code} for '{payload['model']}'. Using fallback.")
                 return None
 
             if response.status_code == 429 or 500 <= response.status_code < 600:

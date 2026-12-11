@@ -177,9 +177,14 @@ class WebSearchVerifier:
     Fetches real-time news via Google News RSS (localized for FI, SE, US) & web queries,
     detecting structural red flags and positive turnaround catalysts.
     """
-    def __init__(self, api_key: Optional[str] = None, model: str = "google/gemini-2.5-flash"):
+    def __init__(self, api_key: Optional[str] = None, model: str = "google/gemini-3.5-flash-lite"):
         self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
-        self.model = model
+        _retired = {
+            "google/gemini-2.5-flash": "google/gemini-3.5-flash-lite",
+            "meta-llama/llama-3-8b-instruct:free": "google/gemini-2.5-flash-lite",
+        }
+        raw_model = (model or "google/gemini-3.5-flash-lite").strip()
+        self.model = _retired.get(raw_model, raw_model)
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
@@ -467,8 +472,8 @@ Respond ONLY with valid JSON in the following format:
 }}
 """
         models_to_try = [self.model]
-        if ":free" in self.model:
-            models_to_try.append("google/gemini-2.5-flash")
+        if "google/gemini-2.5-flash-lite" not in models_to_try:
+            models_to_try.append("google/gemini-2.5-flash-lite")
 
         for m_name in models_to_try:
             try:

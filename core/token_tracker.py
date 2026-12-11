@@ -61,6 +61,8 @@ def _atomic_write_json(target_path: Path, payload: Any, ensure_ascii: bool = Fal
 # Model Pricing per 1,000,000 tokens (USD)
 # Verified from OpenRouter API (/api/v1/models)
 MODEL_PRICING: Dict[str, Dict[str, float]] = {
+    "google/gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
+    "google/gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50},
     "google/gemini-2.5-flash": {"input": 0.30, "output": 2.50},
     "google/gemini-2.5-flash-image": {"input": 0.30, "output": 2.50},
     "google/gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40},
