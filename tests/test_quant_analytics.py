@@ -426,3 +426,109 @@ def test_regional_market_regimes(monkeypatch):
     assert "sma_10" in regimes["FI"]
     assert "sma_20" in regimes["FI"]
 
+
+def test_p13_mfe_mae_filters_closed_ghosts_and_duplicates(tmp_path):
+    """Verifies MFE/MAE only includes active state positions and excludes closed, UNFILLED_GAP_UP, zero-qty, and alias duplicates."""
+    import json
+
+    exec_csv = tmp_path / "p13_execution_audit.csv"
+    exec_csv.write_text(
+        "Date,Ticker,Sub_Strategy,Action,Paper_Price,Limit_Price,NextDay_Open,NextDay_Low,NextDay_High,NextDay_Close,Would_Have_Filled,Realistic_Fill_Price,Slippage_vs_Paper_Pct,FX_Fee_EUR,Broker_Fee_EUR\n"
+        "2026-11-29,ITECH.ST,satellite_nordic_microcap_catalyst,BUY,61.4,61.5228,63.0,62.5,64.0,63.5,UNFILLED_GAP_UP,,2.6059,2.93,15.0\n",
+        encoding="utf-8",
+    )
+
+    state_json = tmp_path / "portfolio_P13_Live_Candidate_state.json"
+    state_json.write_text(
+        json.dumps({
+            "portfolio_id": "P13_Live_Candidate",
+            "starting_balance": 7900.0,
+            "cash_balance": 1285.0,
+            "positions": [
+                {
+                    "Ticker": "MSAB-B.ST",
+                    "Buy Date": "2026-11-26",
+                    "Buy Price": 101.5,
+                    "Shares": 244.0,
+                    "current_price": 105.0,
+                    "Sub_Strategy": "core_nordic_midcap_quality",
+                },
+                {
+                    "Ticker": "MEKKO.HE",
+                    "Buy Date": "2026-11-09",
+                    "Buy Price": 9.6215,
+                    "Shares": 233.0,
+                    "current_price": 9.78,
+                    "Sub_Strategy": "core_nordic_midcap_quality",
+                },
+                {
+                    "Ticker": "MARIMEKKO.HE",
+                    "Buy Date": "2026-11-09",
+                    "Buy Price": 9.6215,
+                    "Shares": 233.0,
+                    "current_price": 9.6215,
+                    "Sub_Strategy": "core_nordic_midcap_quality",
+                },
+                {
+                    "Ticker": "LIME.ST",
+                    "Buy Date": "2026-11-05",
+                    "Buy Price": 261.6957,
+                    "Shares": 92.0,
+                    "current_price": 266.0,
+                    "Sub_Strategy": "core_nordic_midcap_quality",
+                },
+                {
+                    "Ticker": "ITECH.ST",
+                    "Buy Date": "2026-11-29",
+                    "Buy Price": 61.40,
+                    "Shares": 214.0,
+                    "current_price": 63.5,
+                },
+                {
+                    "Ticker": "ZEROQTY.ST",
+                    "Buy Date": "2026-11-20",
+                    "Buy Price": 50.0,
+                    "Shares": 0.0,
+                    "current_price": 52.0,
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    shadow_jsonl = tmp_path / "p13_shadow_audit_log.jsonl"
+    entry = {
+        "timestamp": "2026-11-30T20:00:00+00:00",
+        "regime": {},
+        "portfolio_snapshot": {"cash_balance": 1285.0, "non_hodl_stock_value_eur": 6400.0, "total_p13_equity_eur": 7685.0},
+        "candidates_ranking": {},
+        "open_positions_health": [
+            {"ticker": "SEDANA.ST", "current_price": 15.0, "pnl_pct": -5.0, "drawdown_from_peak_pct": 5.0, "distance_to_stop_pct": 10.0, "distance_to_partial_tp_pct": 20.0, "trading_days_held": 12, "nlp_status": "HOLD"},
+            {"ticker": "MOB.ST", "current_price": 25.0, "pnl_pct": 2.0, "drawdown_from_peak_pct": 1.0, "distance_to_stop_pct": 12.0, "distance_to_partial_tp_pct": 15.0, "trading_days_held": 9, "nlp_status": "HOLD"},
+            {"ticker": "EQV1V.HE", "current_price": 8.0, "pnl_pct": 1.0, "drawdown_from_peak_pct": 0.0, "distance_to_stop_pct": 14.0, "distance_to_partial_tp_pct": 24.0, "trading_days_held": 15, "nlp_status": "HOLD"},
+            {"ticker": "ITECH.ST", "current_price": 63.5, "pnl_pct": 3.4, "drawdown_from_peak_pct": 0.0, "distance_to_stop_pct": 15.0, "distance_to_partial_tp_pct": 20.0, "trading_days_held": 1, "nlp_status": "HOLD"},
+            {"ticker": "MARIMEKKO.HE", "current_price": 9.6215, "pnl_pct": 0.0, "drawdown_from_peak_pct": 0.0, "distance_to_stop_pct": 15.0, "distance_to_partial_tp_pct": 25.0, "trading_days_held": 0, "nlp_status": "HOLD"},
+            {"ticker": "MEKKO.HE", "current_price": 9.78, "pnl_pct": 1.65, "drawdown_from_peak_pct": 0.0, "distance_to_stop_pct": 16.0, "distance_to_partial_tp_pct": 23.0, "trading_days_held": 15, "nlp_status": "HOLD"},
+            {"ticker": "LIME.ST", "current_price": 266.0, "pnl_pct": 1.64, "drawdown_from_peak_pct": 0.0, "distance_to_stop_pct": 15.0, "distance_to_partial_tp_pct": 23.0, "trading_days_held": 17, "nlp_status": "HOLD"},
+            {"ticker": "MSAB-B.ST", "current_price": 105.0, "pnl_pct": 3.45, "drawdown_from_peak_pct": 0.0, "distance_to_stop_pct": 18.0, "distance_to_partial_tp_pct": 21.0, "trading_days_held": 2, "nlp_status": "HOLD"},
+        ],
+    }
+    shadow_jsonl.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+
+    res = qa.analyze_p13_real_market_and_counterfactual(tmp_path, fetch_live_prices=False, use_llm=False)
+    mfe_df = res["mfe_mae_df"]
+
+    assert list(mfe_df["Ticker"]) == ["MSAB-B.ST", "MEKKO.HE", "LIME.ST"]
+    mekko_row = mfe_df[mfe_df["Ticker"] == "MEKKO.HE"].iloc[0]
+    assert mekko_row["Shares"] == 233
+    assert mekko_row["Buy_Price"] == pytest.approx(9.6215, rel=1e-4)
+    assert mekko_row["MAE_Worst_PnL_Pct"] == pytest.approx(1.65, rel=1e-4)
+
+    msab_row = mfe_df[mfe_df["Ticker"] == "MSAB-B.ST"].iloc[0]
+    assert msab_row["Shares"] == 244
+    assert msab_row["Buy_Price"] == pytest.approx(101.5, rel=1e-4)
+
+    lime_row = mfe_df[mfe_df["Ticker"] == "LIME.ST"].iloc[0]
+    assert lime_row["Shares"] == 92
+    assert lime_row["Buy_Price"] == pytest.approx(261.6957, rel=1e-4)
+

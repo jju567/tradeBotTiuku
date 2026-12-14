@@ -1222,6 +1222,253 @@ def get_credit_macro_stress_indicator(cache_path: Optional[Path] = None) -> Dict
     }
 
 
+def _normalize_p13_ticker(ticker: str, market: Optional[str] = None) -> str:
+    """Normalize a P13 ticker symbol to its canonical Yahoo Finance ticker."""
+    raw = str(ticker or "").strip().upper()
+    if not raw:
+        return ""
+    try:
+        from screener.price_fetcher import normalize_ticker
+        return normalize_ticker(raw, market=market)
+    except Exception:
+        aliases = {
+            "MARIMEKKO.HE": "MEKKO.HE",
+            "MARIMEKKO": "MEKKO.HE",
+            "EQ.HE": "EQV1V.HE",
+            "EQ": "EQV1V.HE",
+            "LIME_TECHNOLOGIES.ST": "LIME.ST",
+            "LIME_TECHNOLOGIES": "LIME.ST",
+            "FARON_PHARMACEUTICALS.HE": "FARON.HE",
+            "FARON_PHARMACEUTICALS": "FARON.HE",
+        }
+        return aliases.get(raw, raw)
+
+
+def _extract_unfilled_gap_up_buys(exec_df: pd.DataFrame) -> Tuple[set, set]:
+    """Return ((norm_ticker, date_str), norm_ticker) sets for BUY orders that did not fill."""
+    unfilled_by_date: set = set()
+    latest_buy_status: Dict[str, Tuple[str, str]] = {}
+    if exec_df is None or exec_df.empty:
+        return unfilled_by_date, set()
+
+    for _, row in exec_df.iterrows():
+        action = str(row.get("Action") or "").strip().upper()
+        if action != "BUY":
+            continue
+        norm_t = _normalize_p13_ticker(str(row.get("Ticker") or ""))
+        if not norm_t:
+            continue
+        order_date = str(row.get("Date") or "").strip()[:10]
+        fill_status = str(row.get("Would_Have_Filled") or "").strip().upper()
+        fill_px = row.get("Realistic_Fill_Price")
+        is_unfilled = (
+            fill_status == "UNFILLED_GAP_UP"
+            or pd.isna(fill_px)
+            or str(fill_px).strip() == ""
+        )
+        if is_unfilled:
+            if order_date:
+                unfilled_by_date.add((norm_t, order_date))
+            prev = latest_buy_status.get(norm_t)
+            if prev is None or order_date >= prev[0]:
+                latest_buy_status[norm_t] = (order_date, "UNFILLED_GAP_UP")
+        else:
+            prev = latest_buy_status.get(norm_t)
+            if prev is None or order_date >= prev[0]:
+                latest_buy_status[norm_t] = (order_date, fill_status or "FILLED")
+
+    unfilled_tickers = {
+        t for t, (_, status) in latest_buy_status.items() if status == "UNFILLED_GAP_UP"
+    }
+    return unfilled_by_date, unfilled_tickers
+
+
+def _is_unfilled_or_empty_position(
+    pos: Dict[str, Any],
+    norm_t: str,
+    unfilled_by_date: set,
+    unfilled_tickers: set,
+) -> bool:
+    """Return True if a state position is an unfilled gap-up ghost or has zero/negative shares."""
+    raw_qty = pos.get("Shares") if "Shares" in pos else (pos.get("shares") if "shares" in pos else pos.get("qty"))
+    if raw_qty is not None:
+        try:
+            if float(raw_qty) <= 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+
+    if pos.get("Cancelled_Unfilled_Gap_Up") is True:
+        return True
+
+    fill_status = str(pos.get("Would_Have_Filled") or "").strip().upper()
+    if fill_status == "UNFILLED_GAP_UP":
+        return True
+
+    if (
+        pos.get("Execution_Verified") is True
+        and "Realistic_Fill_Price" in pos
+        and pos.get("Realistic_Fill_Price") in (None, "")
+    ):
+        return True
+
+    buy_date = str(pos.get("Buy Date") or pos.get("buy_date") or "").strip()[:10]
+    if (norm_t, buy_date) in unfilled_by_date or norm_t in unfilled_tickers:
+        return True
+
+    return False
+
+
+def _build_active_p13_positions(
+    state_data: Dict[str, Any],
+    unfilled_by_date: set,
+    unfilled_tickers: set,
+) -> Dict[str, Dict[str, Any]]:
+    """Build a deduplicated map of normalized ticker -> active open position from state JSON."""
+    raw_positions = state_data.get("positions")
+    if raw_positions is None:
+        raw_positions = state_data.get("open_positions")
+    if not isinstance(raw_positions, list):
+        return {}
+
+    active_by_ticker: Dict[str, Dict[str, Any]] = {}
+    for pos in raw_positions:
+        if not isinstance(pos, dict):
+            continue
+        raw_t = str(pos.get("Ticker") or pos.get("ticker") or "").strip().upper()
+        if not raw_t:
+            continue
+        market = str(pos.get("market") or pos.get("Market") or "").strip().upper() or None
+        norm_t = _normalize_p13_ticker(raw_t, market=market)
+        if not norm_t:
+            continue
+        if _is_unfilled_or_empty_position(pos, norm_t, unfilled_by_date, unfilled_tickers):
+            continue
+
+        existing = active_by_ticker.get(norm_t)
+        if existing is None:
+            active_by_ticker[norm_t] = pos
+            continue
+
+        # Prefer canonical Yahoo ticker over alias duplicates (e.g. MEKKO.HE over MARIMEKKO.HE)
+        existing_raw = str(existing.get("Ticker") or existing.get("ticker") or "").strip().upper()
+        if raw_t == norm_t and existing_raw != norm_t:
+            active_by_ticker[norm_t] = pos
+
+    return active_by_ticker
+
+
+def _build_mfe_mae_dataframe(
+    state_data: Dict[str, Any],
+    shadow_entries: List[Dict[str, Any]],
+    exec_df: pd.DataFrame,
+    latest_prices: Dict[str, float],
+) -> pd.DataFrame:
+    """
+    Build MFE/MAE & Stop-Distance X-Ray strictly from active open positions in state_data,
+    excluding closed positions, UNFILLED_GAP_UP ghosts, zero-qty rows, and alias duplicates.
+    """
+    unfilled_by_date, unfilled_tickers = _extract_unfilled_gap_up_buys(exec_df)
+    active_positions = _build_active_p13_positions(state_data, unfilled_by_date, unfilled_tickers)
+    if not active_positions:
+        return pd.DataFrame()
+
+    pos_history: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in shadow_entries:
+        for hp in entry.get("open_positions_health", []):
+            raw_hp_t = str(hp.get("ticker") or "").strip().upper()
+            if not raw_hp_t:
+                continue
+            norm_hp_t = _normalize_p13_ticker(raw_hp_t)
+            if norm_hp_t not in active_positions:
+                continue
+            hp_status = str(hp.get("would_have_filled") or hp.get("Would_Have_Filled") or "").strip().upper()
+            if hp_status == "UNFILLED_GAP_UP":
+                continue
+            hp_qty = hp.get("qty") if "qty" in hp else hp.get("shares")
+            if hp_qty is not None and float(hp_qty) <= 0:
+                continue
+            days_held = int(hp.get("trading_days_held", 0) or 0)
+            pnl_val = float(hp.get("pnl_pct", 0.0) or 0.0)
+            if raw_hp_t != norm_hp_t and days_held == 0 and abs(pnl_val) < 1e-9:
+                continue
+            pos_history.setdefault(norm_hp_t, []).append(hp)
+
+    today_utc = datetime.now(timezone.utc).date()
+    mfe_mae_rows: List[Dict[str, Any]] = []
+    for norm_t, pos in active_positions.items():
+        snaps = pos_history.get(norm_t, [])
+        buy_price = float(pos.get("Buy Price") or pos.get("buy_price") or 0.0)
+        raw_qty = pos.get("Shares") if "Shares" in pos else (pos.get("shares") if "shares" in pos else pos.get("qty"))
+        shares_val = round(float(raw_qty), 4) if raw_qty is not None else None
+        if isinstance(shares_val, float) and shares_val.is_integer():
+            shares_val = int(shares_val)
+
+        if snaps:
+            pnls = [float(s.get("pnl_pct", 0.0)) for s in snaps]
+            dds = [float(s.get("drawdown_from_peak_pct", 0.0)) for s in snaps]
+            latest = snaps[-1]
+            cur_px = float(latest.get("current_price") or latest_prices.get(norm_t) or pos.get("current_price") or buy_price or 0.0)
+            cur_pnl = float(latest.get("pnl_pct", 0.0))
+            mfe_pnl = max(pnls) if pnls else cur_pnl
+            mae_pnl = min(pnls) if pnls else cur_pnl
+            max_dd = max(dds) if dds else 0.0
+            dist_stop = float(latest.get("distance_to_stop_pct", 0.0))
+            dist_tp = float(latest.get("distance_to_partial_tp_pct", 0.0))
+            days_held = int(latest.get("trading_days_held", 0))
+            nlp_status = str(latest.get("nlp_status") or "HOLD")
+            sub_strat = str(latest.get("sub_strategy") or pos.get("Sub_Strategy") or "core_nordic_midcap_quality")
+        else:
+            cur_px = float(latest_prices.get(norm_t) or pos.get("current_price") or buy_price or 0.0)
+            cur_pnl = ((cur_px - buy_price) / buy_price * 100.0) if buy_price > 0 else 0.0
+            peak_px = float(pos.get("Peak Price") or pos.get("peak_price") or pos.get("highest_price_seen") or max(buy_price, cur_px))
+            if cur_px > peak_px:
+                peak_px = cur_px
+            peak_pnl = ((peak_px - buy_price) / buy_price * 100.0) if buy_price > 0 else cur_pnl
+            mfe_pnl = max(peak_pnl, cur_pnl)
+            mae_pnl = min(0.0, cur_pnl) if cur_pnl < 0 else cur_pnl
+            max_dd = ((peak_px - cur_px) / peak_px * 100.0) if peak_px > 0 else 0.0
+            stop_px = float(pos.get("stop_threshold") or pos.get("eod_stop_threshold") or 0.0)
+            if stop_px <= 0 and buy_price > 0:
+                stop_pct = float(pos.get("dynamic_stop_pct") or 15.0) / 100.0
+                stop_px = buy_price * (1.0 - stop_pct)
+            dist_stop = ((cur_px - stop_px) / cur_px * 100.0) if cur_px > 0 and stop_px > 0 else 0.0
+            tp_px = buy_price * 1.25
+            dist_tp = 0.0 if pos.get("partial_profit_taken", False) else (
+                max(0.0, (tp_px - cur_px) / cur_px * 100.0) if cur_px > 0 and buy_price > 0 else 0.0
+            )
+            buy_date_str = str(pos.get("Buy Date") or pos.get("buy_date") or "").strip()[:10]
+            try:
+                b_date = datetime.strptime(buy_date_str, "%Y-%m-%d").date()
+                days_held = max(0, int(np.busday_count(b_date, today_utc)))
+            except Exception:
+                days_held = 0
+            nlp_status = str((pos.get("Entry_Hard_Facts") or {}).get("nlp_verdict") or "HOLD")
+            sub_strat = str(pos.get("Sub_Strategy") or pos.get("sub_strategy") or "core_nordic_midcap_quality")
+
+        row_dict: Dict[str, Any] = {
+            "Ticker": norm_t,
+            "Sub_Strategy": sub_strat,
+            "Shares": shares_val,
+            "Buy_Price": round(buy_price, 4),
+            "Current_Price": round(cur_px, 3),
+            "Current_PnL_Pct": round(cur_pnl, 2),
+            "MFE_Peak_PnL_Pct": round(mfe_pnl, 2),
+            "MAE_Worst_PnL_Pct": round(mae_pnl, 2),
+            "Max_Drawdown_From_Peak_Pct": round(max_dd, 2),
+            "Distance_to_Stop_Pct": round(dist_stop, 2),
+            "Distance_to_Partial_TP_Pct": round(dist_tp, 2),
+            "Trading_Days_Held": days_held,
+            "NLP_Status": nlp_status,
+        }
+        mfe_mae_rows.append(row_dict)
+
+    mfe_mae_df = pd.DataFrame(mfe_mae_rows)
+    if not mfe_mae_df.empty:
+        mfe_mae_df = mfe_mae_df.sort_values("Current_PnL_Pct", ascending=False).reset_index(drop=True)
+    return mfe_mae_df
+
+
 def analyze_p13_real_market_and_counterfactual(
     portfolios_dir: Path,
     fetch_live_prices: bool = False,
@@ -1548,35 +1795,12 @@ def analyze_p13_real_market_and_counterfactual(
     # ------------------------------------------------------------------
     # 4. Open Positions MFE / MAE & Stop-Distance X-Ray
     # ------------------------------------------------------------------
-    pos_history: Dict[str, List[Dict[str, Any]]] = {}
-    for entry in shadow_entries:
-        for hp in entry.get("open_positions_health", []):
-            t_sym = str(hp.get("ticker") or "").strip().upper()
-            if t_sym:
-                pos_history.setdefault(t_sym, []).append(hp)
-
-    mfe_mae_rows: List[Dict[str, Any]] = []
-    for t_sym, snaps in pos_history.items():
-        pnls = [float(s.get("pnl_pct", 0.0)) for s in snaps]
-        dds = [float(s.get("drawdown_from_peak_pct", 0.0)) for s in snaps]
-        latest = snaps[-1]
-        mfe_mae_rows.append({
-            "Ticker": t_sym,
-            "Sub_Strategy": str(latest.get("sub_strategy") or "core_nordic_midcap_quality"),
-            "Current_Price": round(float(latest.get("current_price", 0.0)), 3),
-            "Current_PnL_Pct": round(float(latest.get("pnl_pct", 0.0)), 2),
-            "MFE_Peak_PnL_Pct": round(max(pnls), 2) if pnls else 0.0,
-            "MAE_Worst_PnL_Pct": round(min(pnls), 2) if pnls else 0.0,
-            "Max_Drawdown_From_Peak_Pct": round(max(dds), 2) if dds else 0.0,
-            "Distance_to_Stop_Pct": round(float(latest.get("distance_to_stop_pct", 0.0)), 2),
-            "Distance_to_Partial_TP_Pct": round(float(latest.get("distance_to_partial_tp_pct", 0.0)), 2),
-            "Trading_Days_Held": int(latest.get("trading_days_held", 0)),
-            "NLP_Status": str(latest.get("nlp_status") or "HOLD"),
-        })
-
-    mfe_mae_df = pd.DataFrame(mfe_mae_rows)
-    if not mfe_mae_df.empty:
-        mfe_mae_df = mfe_mae_df.sort_values("Current_PnL_Pct", ascending=False).reset_index(drop=True)
+    mfe_mae_df = _build_mfe_mae_dataframe(
+        state_data=state_data,
+        shadow_entries=shadow_entries,
+        exec_df=exec_df,
+        latest_prices=latest_prices,
+    )
 
     # Latest portfolio snapshot
     latest_snap = shadow_entries[-1].get("portfolio_snapshot", {}) if shadow_entries else {
