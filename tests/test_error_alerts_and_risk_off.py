@@ -226,3 +226,43 @@ def test_watchdog_run_health_check_sends_alert_on_stale(tmp_path: Path):
         assert rc == 1
         mock_alert.assert_called_once()
         assert mock_alert.call_args.kwargs["source"] == "watchdog:daemon_heartbeat"
+
+
+def test_daemon_background_heartbeat_updates_during_long_cycle(tmp_path: Path):
+    """Verify background heartbeat thread keeps daemon_status.json fresh during long cycles
+    and pauses updates if a cycle exceeds max_cycle_minutes (deadlock guard)."""
+    import time
+    import main_controller
+
+    status_file = tmp_path / "daemon_status.json"
+    daemon = main_controller.MasterLiveTradingDaemon.__new__(main_controller.MasterLiveTradingDaemon)
+    daemon._cycle_running = True
+    daemon._cycle_started_at = datetime.now(timezone.utc)
+
+    with patch.object(main_controller, "DEFAULT_DAEMON_STATUS_JSON", status_file):
+        stop_ev, hb_thread = daemon._start_heartbeat_thread(
+            mode="schedule",
+            daily_at="23:05",
+            interval_seconds=0.05,
+            max_cycle_minutes=180.0,
+        )
+        try:
+            time.sleep(0.18)
+            assert status_file.exists()
+            data1 = json.loads(status_file.read_text(encoding="utf-8"))
+            assert data1["status"] == "running"
+            assert data1["cycle_running"] is True
+            assert "cycle_started_at" in data1
+            hb1 = data1["last_heartbeat"]
+
+            # Simulate a stalled cycle exceeding max_cycle_minutes -> heartbeat must pause
+            daemon._cycle_started_at = datetime.now(timezone.utc) - timedelta(minutes=200)
+            time.sleep(0.12)
+            hb_after_stall = json.loads(status_file.read_text(encoding="utf-8"))["last_heartbeat"]
+            time.sleep(0.12)
+            hb_later = json.loads(status_file.read_text(encoding="utf-8"))["last_heartbeat"]
+            assert hb_later == hb_after_stall
+            assert hb1 <= hb_after_stall
+        finally:
+            daemon._stop_heartbeat_thread(stop_ev, hb_thread)
+        assert not hb_thread.is_alive()

@@ -32,6 +32,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -124,7 +125,7 @@ def _atomic_write_json(target_path: Path, payload: Any, ensure_ascii: bool = Fal
     """Writes JSON atomically via a PID-scoped temporary file and os.replace to prevent partial reads."""
     target_path = Path(target_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
+    tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, ensure_ascii=ensure_ascii)
@@ -4075,6 +4076,16 @@ class MasterLiveTradingDaemon:
 
     def run_cycle(self) -> Dict[str, Dict[str, Any]]:
         """Runs a complete walk-forward cycle across all 10 portfolios."""
+        self._cycle_running = True
+        self._cycle_started_at = datetime.now(timezone.utc)
+        try:
+            return self._run_cycle_impl()
+        finally:
+            self._cycle_running = False
+            self._cycle_started_at = None
+
+    def _run_cycle_impl(self) -> Dict[str, Dict[str, Any]]:
+        """Internal implementation of a complete walk-forward cycle across all portfolios."""
         print("\n" + "=" * 100)
         print(f"🚀 MULTI-PORTFOLIO LIVE WALK-FORWARD ENGINE: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
         print("=" * 100)
@@ -4191,27 +4202,92 @@ class MasterLiveTradingDaemon:
 
     def _update_daemon_status(self, status: str = "running", mode: str = "schedule", daily_at: str = "23:05") -> None:
         """Writes/updates daemon process status and heartbeat to data/daemon_status.json."""
-        try:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            if not hasattr(self, "_daemon_started_at"):
-                self._daemon_started_at = now_iso
-            payload = {
-                "pid": os.getpid(),
-                "status": status,
-                "mode": mode,
-                "daily_at": daily_at,
-                "started_at": self._daemon_started_at,
-                "last_heartbeat": now_iso,
-            }
-            _atomic_write_json(DEFAULT_DAEMON_STATUS_JSON, payload)
-        except Exception as e:
-            logger.debug(f"Could not update daemon status JSON: {e}")
+        lock = getattr(self, "_daemon_status_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._daemon_status_lock = lock
+        with lock:
+            try:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                if not hasattr(self, "_daemon_started_at"):
+                    self._daemon_started_at = now_iso
+                cycle_running = bool(getattr(self, "_cycle_running", False))
+                cycle_started_dt = getattr(self, "_cycle_started_at", None)
+                payload: Dict[str, Any] = {
+                    "pid": os.getpid(),
+                    "status": status,
+                    "mode": mode,
+                    "daily_at": daily_at,
+                    "started_at": self._daemon_started_at,
+                    "last_heartbeat": now_iso,
+                    "cycle_running": cycle_running,
+                }
+                if cycle_running and isinstance(cycle_started_dt, datetime):
+                    payload["cycle_started_at"] = cycle_started_dt.isoformat()
+                _atomic_write_json(DEFAULT_DAEMON_STATUS_JSON, payload)
+            except Exception as e:
+                logger.debug(f"Could not update daemon status JSON: {e}")
+
+    def _start_heartbeat_thread(
+        self,
+        mode: str = "schedule",
+        daily_at: str = "23:05",
+        interval_seconds: float = 30.0,
+        max_cycle_minutes: float = 180.0,
+    ) -> Tuple[threading.Event, threading.Thread]:
+        """
+        Starts a background daemon thread that keeps data/daemon_status.json fresh
+        while long-running EOD/weekly cycles are executing in the main thread.
+
+        If a single cycle runs longer than `max_cycle_minutes`, the heartbeat pauses
+        so the external watchdog can still detect genuine infinite hangs/deadlocks.
+        """
+        stop_event = threading.Event()
+        stall_warned = False
+
+        def _heartbeat_worker() -> None:
+            nonlocal stall_warned
+            while not stop_event.wait(timeout=interval_seconds):
+                cycle_running = bool(getattr(self, "_cycle_running", False))
+                cycle_started_dt = getattr(self, "_cycle_started_at", None)
+                if cycle_running and isinstance(cycle_started_dt, datetime):
+                    elapsed_min = (datetime.now(timezone.utc) - cycle_started_dt).total_seconds() / 60.0
+                    if elapsed_min > max_cycle_minutes:
+                        if not stall_warned:
+                            logger.warning(
+                                f"⚠️ [Heartbeat] Cycle has exceeded {max_cycle_minutes:.0f} min "
+                                f"({elapsed_min:.1f} min). Pausing heartbeat updates so watchdog can alert."
+                            )
+                            stall_warned = True
+                        continue
+                stall_warned = False
+                self._update_daemon_status("running", mode, daily_at=daily_at)
+
+        hb_thread = threading.Thread(
+            target=_heartbeat_worker,
+            name="tiuku-daemon-heartbeat",
+            daemon=True,
+        )
+        hb_thread.start()
+        return stop_event, hb_thread
+
+    def _stop_heartbeat_thread(
+        self,
+        stop_event: Optional[threading.Event],
+        hb_thread: Optional[threading.Thread],
+    ) -> None:
+        """Stops the background heartbeat thread cleanly."""
+        if stop_event is not None:
+            stop_event.set()
+        if hb_thread is not None and hb_thread.is_alive():
+            hb_thread.join(timeout=5.0)
 
     def run_loop(self, interval_hours: float = 24.0) -> None:
         """Runs the multi-portfolio engine continuously with a sleep loop."""
         interval_seconds = int(interval_hours * 3600)
         logger.info(f"Starting continuous multi-portfolio daemon loop (Interval: {interval_hours}h)...")
         self._update_daemon_status("running", "loop", daily_at="N/A")
+        hb_stop, hb_thread = self._start_heartbeat_thread(mode="loop", daily_at="N/A")
         try:
             while True:
                 try:
@@ -4234,6 +4310,7 @@ class MasterLiveTradingDaemon:
                     )
                     time.sleep(60)
         finally:
+            self._stop_heartbeat_thread(hb_stop, hb_thread)
             self._update_daemon_status("stopped", "loop", daily_at="N/A")
 
     def run_intraday_p12_tick(self) -> None:
@@ -4254,29 +4331,30 @@ class MasterLiveTradingDaemon:
         - Purely End-Of-Day (EOD) analysis. Intraday market-hours scanning is decommissioned.
         """
         self._update_daemon_status("running", "schedule", daily_at=daily_at)
-        if run_immediately:
-            logger.info("🚀 [Scheduler] Suoritetaan välitön alkukierros käynnistyksen yhteydessä...")
-            try:
-                self.run_cycle()
-            except Exception as e:
-                tb_str = traceback.format_exc()
-                logger.error(f"Virhe alkukierroksessa: {e}\n{tb_str}")
-                send_error_alert(
-                    source="Scheduler (Alkukierros)",
-                    error=e,
-                    tb_str=tb_str,
-                    cooldown_minutes=45.0,
-                )
-
-        logger.info(f"⏰ [Scheduler] Ajastin aktivoitu: Päivittäinen iltasykli asetettu klo {daily_at} (järjestelmäaika)")
-        schedule.every().day.at(daily_at).do(self.run_cycle)
-
-        if interval_hours and interval_hours > 0:
-            logger.info(f"⏰ [Scheduler] Lisätty jaksottainen ajo {interval_hours} tunnin välein")
-            schedule.every(interval_hours).hours.do(self.run_cycle)
-
-        logger.info("⏳ [Scheduler] Valmiustilassa. Odotetaan ajastettua ilta-ajoa (tarkistus 30s välein)...")
+        hb_stop, hb_thread = self._start_heartbeat_thread(mode="schedule", daily_at=daily_at)
         try:
+            if run_immediately:
+                logger.info("🚀 [Scheduler] Suoritetaan välitön alkukierros käynnistyksen yhteydessä...")
+                try:
+                    self.run_cycle()
+                except Exception as e:
+                    tb_str = traceback.format_exc()
+                    logger.error(f"Virhe alkukierroksessa: {e}\n{tb_str}")
+                    send_error_alert(
+                        source="Scheduler (Alkukierros)",
+                        error=e,
+                        tb_str=tb_str,
+                        cooldown_minutes=45.0,
+                    )
+
+            logger.info(f"⏰ [Scheduler] Ajastin aktivoitu: Päivittäinen iltasykli asetettu klo {daily_at} (järjestelmäaika)")
+            schedule.every().day.at(daily_at).do(self.run_cycle)
+
+            if interval_hours and interval_hours > 0:
+                logger.info(f"⏰ [Scheduler] Lisätty jaksottainen ajo {interval_hours} tunnin välein")
+                schedule.every(interval_hours).hours.do(self.run_cycle)
+
+            logger.info("⏳ [Scheduler] Valmiustilassa. Odotetaan ajastettua ilta-ajoa (tarkistus 30s välein)...")
             while True:
                 try:
                     self._update_daemon_status("running", "schedule", daily_at=daily_at)
@@ -4296,6 +4374,7 @@ class MasterLiveTradingDaemon:
                     )
                     time.sleep(60)
         finally:
+            self._stop_heartbeat_thread(hb_stop, hb_thread)
             self._update_daemon_status("stopped", "schedule", daily_at=daily_at)
 
 

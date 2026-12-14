@@ -39,6 +39,16 @@ logger = logging.getLogger(__name__)
 _LIVE_FX_CACHE: Dict[str, float] = {}
 
 
+def _safe_fast_info_get(fast_info: Any, attr: str) -> Any:
+    """Safely reads a yfinance FastInfo property, guarding against TypeError/KeyError on delisted tickers."""
+    if fast_info is None:
+        return None
+    try:
+        return getattr(fast_info, attr, None)
+    except Exception:
+        return None
+
+
 def get_live_fx_rates(force_refresh: bool = False) -> Dict[str, float]:
     """
     Fetches live EUR/SEK, EUR/USD, EUR/NOK, and EUR/DKK rates from yfinance once per session,
@@ -55,7 +65,7 @@ def get_live_fx_rates(force_refresh: bool = False) -> Dict[str, float]:
         try:
             tk = yf.Ticker(sym)
             fi = getattr(tk, "fast_info", None)
-            px = getattr(fi, "last_price", None) if fi is not None else None
+            px = _safe_fast_info_get(fi, "last_price")
             if not isinstance(px, (int, float)) or px <= 0:
                 inf = getattr(tk, "info", None) or {}
                 px = inf.get("regularMarketPrice") or inf.get("previousClose")
@@ -401,7 +411,7 @@ def check_share_dilution(
     if shares_curr is None or shares_curr <= 0:
         fast_info = getattr(t, "fast_info", None)
         if fast_info:
-            cand_sh = getattr(fast_info, "shares", None) or getattr(fast_info, "shares_outstanding", None)
+            cand_sh = _safe_fast_info_get(fast_info, "shares") or _safe_fast_info_get(fast_info, "shares_outstanding")
             if isinstance(cand_sh, (int, float)) and cand_sh > 0:
                 shares_curr = float(cand_sh)
     if (shares_curr is None or shares_curr <= 0) and bs_sh_a is not None and bs_sh_a > 0:
@@ -1231,7 +1241,7 @@ def get_hard_financials(ticker: str) -> Dict[str, Any]:
             result["industry"] = str(ind_val).strip() if ind_val else None
 
             # Market Cap & FCF Yield %
-            mcap = (fast_info and getattr(fast_info, "market_cap", None)) or info.get("marketCap")
+            mcap = _safe_fast_info_get(fast_info, "market_cap") or info.get("marketCap")
             result["market_cap"] = float(mcap) if mcap is not None else None
             fcf_for_yield = result.get("free_cash_flow")
             if fcf_for_yield is not None and mcap is not None and float(mcap) > 0:

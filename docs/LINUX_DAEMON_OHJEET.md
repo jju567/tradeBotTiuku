@@ -185,7 +185,7 @@ ubuntu ALL=(ALL) NOPASSWD: /bin/systemctl restart tradebot-tiuku-daemon, /bin/sy
 Järjestelmä käyttää `.env`-tiedoston SMTP-asetuksia (`SMTP_SERVER`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `ALERT_EMAIL`) hälyttämään sähköpostitse, jos:
 1. `main_controller.py`:n ajastinsilmukassa tapahtuu odottamaton poikkeus (sis. traceback ja 45 min cooldown).
 2. `tradebot-tiuku-daemon.service` tai `tradebot-tiuku-ui.service` kaatuu (`OnFailure=tradebot-tiuku-alert@%n.service`).
-3. Palvelu jää pysähtyneeksi tai daemonin heartbeat (`data/daemon_status.json`) jumiutuu yli 45 minuutiksi (`tradebot-tiuku-watchdog.timer`, tarkistus 10 min välein, 60 min cooldown).
+3. Palvelu jää pysähtyneeksi tai daemonin heartbeat (`data/daemon_status.json`) jumiutuu yli 45 minuutiksi (`tradebot-tiuku-watchdog.timer`, tarkistus 10 min välein, 60 min cooldown). Daemon pitää heartbeatin tuoreena taustasäikeessä myös pitkien EOD-/viikkokierrosten aikana (180 min deadlock-suojakatolla).
 
 ### Asennus palvelimella:
 ```bash

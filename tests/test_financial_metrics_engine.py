@@ -967,3 +967,23 @@ def test_calendar_aware_freshness_gate_distinguishes_yahoo_hole_vs_normal_lag():
     passed_3, reasons_3 = matches_nordic_midcap_compounder("OLD.ST", hf_stale_145, meta)
     assert passed_3 is False
     assert any("REJECTED_STALE_DATA" in r for r in reasons_3)
+
+
+def test_safe_fast_info_get_handles_delisted_typeerror():
+    """Verify _safe_fast_info_get catches TypeError raised by yfinance FastInfo.market_cap on delisted tickers (e.g. PSTV)."""
+    from screener.financial_metrics_engine import _safe_fast_info_get
+
+    class BrokenFastInfo:
+        @property
+        def market_cap(self):
+            # Reproduces yfinance quote.py: float(shares * self.last_price) when last_price is None
+            return float(1000000 * None)
+
+        @property
+        def last_price(self):
+            return 12.34
+
+    fi = BrokenFastInfo()
+    assert _safe_fast_info_get(fi, "market_cap") is None
+    assert _safe_fast_info_get(fi, "last_price") == 12.34
+    assert _safe_fast_info_get(None, "market_cap") is None
